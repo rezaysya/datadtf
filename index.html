@@ -473,8 +473,8 @@
                 obj[key] = '';
               } else if (typeof cell.v === 'number') {
                 obj[key] = cell.v;
-              } else if (cell.f !== undefined && cell.f !== null) {
-                obj[key] = cell.f;
+              } else if (cell.f !== undefined && cell.f !== null && String(cell.f).trim() !== '') {
+                obj[key] = String(cell.f).trim();
               } else {
                 obj[key] = cell.v ?? '';
               }
@@ -496,28 +496,60 @@
       });
     }
 
+    /**
+     * Normalisasi tanggal menjadi YYYY-MM-DD (UTC-safe) agar filter bulan
+     * (YYYY-MM) dan pengurutan tanggal selalu akurat.
+     * Mendukung:
+     * - Date(2026, 8, 18) atau Date(2026, 8, 18, 15, 37, 41)
+     * - dd/mm/yyyy atau d/m/yy (dengan atau tanpa jam di belakangnya)
+     * - yyyy-mm-dd atau ISO string
+     */
     function normalizeDateString(raw) {
-      if (!raw) return new Date().toISOString().slice(0, 10);
+      if (!raw) return '';
       const str = String(raw).trim();
+      if (!str) return '';
 
-      const gvizDate = str.match(/^Date\((\d+),\s*(\d+),\s*(\d+)\)/);
+      // 1. Format Google GViz Date(YYYY, M_0_based, D, ...)
+      const gvizDate = str.match(/^Date\((\d+),\s*(\d+),\s*(\d+)/);
       if (gvizDate) {
-        const y = gvizDate[1];
+        const y = String(gvizDate[1]).padStart(4, '0');
         const m = String(Number(gvizDate[2]) + 1).padStart(2, '0');
         const d = String(Number(gvizDate[3])).padStart(2, '0');
         return `${y}-${m}-${d}`;
       }
 
-      const dmy = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-      if (dmy) {
-        return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+      // 2. Format YYYY-MM-DD di awal string (misal 2026-09-18 atau 2026-09-18T15:37:41)
+      const isoMatch = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+      if (isoMatch) {
+        const y = isoMatch[1];
+        const m = String(Number(isoMatch[2])).padStart(2, '0');
+        const d = String(Number(isoMatch[3])).padStart(2, '0');
+        return `${y}-${m}-${d}`;
       }
 
+      // 3. Format dd/mm/yyyy atau d/m/yy (opsional diikuti spasi + jam)
+      const dmyMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:\s+.*)?$/);
+      if (dmyMatch) {
+        const d = String(Number(dmyMatch[1])).padStart(2, '0');
+        const m = String(Number(dmyMatch[2])).padStart(2, '0');
+        let yRaw = dmyMatch[3];
+        if (yRaw.length === 2) {
+          yRaw = Number(yRaw) >= 70 ? `19${yRaw}` : `20${yRaw}`;
+        }
+        const y = String(yRaw).padStart(4, '0');
+        return `${y}-${m}-${d}`;
+      }
+
+      // 4. Fallback parsing tanggal lain menggunakan komponen lokal/UTC aman
       const parsed = new Date(str);
       if (!isNaN(parsed.getTime())) {
-        return parsed.toISOString().slice(0, 10);
+        const y = String(parsed.getFullYear()).padStart(4, '0');
+        const m = String(parsed.getMonth() + 1).padStart(2, '0');
+        const d = String(parsed.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
       }
-      return str;
+
+      return '';
     }
 
     function parseNumber(val) {
@@ -541,6 +573,19 @@
       return upper;
     }
 
+    function mapJenisKey(rawJenis) {
+      const upper = String(rawJenis || '').trim().toUpperCase();
+      if (
+        upper.includes('KELUAR') ||
+        upper === 'OUT' ||
+        upper.includes('PEMAKAIAN') ||
+        upper.includes('PAKAI')
+      ) {
+        return 'KELUAR';
+      }
+      return 'MASUK';
+    }
+
     async function loadFromGoogleSheets(cfg, notifySuccess = false) {
       const refreshIcon = document.getElementById('refresh-icon');
       refreshIcon.classList.add('animate-spin');
@@ -549,15 +594,15 @@
         const rawStok = await fetchSheetGvizRows(cfg.spreadsheetId, cfg.tabStok || 'Stok');
         const parsedStok = rawStok
           .map((row) => {
-            const jenisRaw = String(row.jenis || row.tipe || row.mutasi || '').trim().toUpperCase();
-            const jenis = jenisRaw.includes('KELUAR') || jenisRaw === 'OUT' ? 'KELUAR' : 'MASUK';
+            const jenisRaw = row.jenis || row.tipe || row.mutasi || row.status || row.arus || '';
+            const jenis = mapJenisKey(jenisRaw);
             const item = mapItemKey(row.item || row.barang || row.konsumable || '');
             const jumlah = parseNumber(row.jumlah || row.qty || row.volume || 0);
             const tanggal = normalizeDateString(row.tanggal || row.date || '');
             const keterangan = String(row.keterangan || row.catatan || row.project || '-').trim();
             return { tanggal, jenis, item, jumlah, keterangan };
           })
-          .filter((r) => r.item && r.jumlah > 0);
+          .filter((r) => r.item && r.jumlah > 0 && r.tanggal);
 
         let parsedProject = [];
         try {
@@ -572,7 +617,7 @@
               const quantity = parseNumber(row.quantity || row.qty || row.jumlah || 0);
               return { tanggal, nama, panjangMeter, quantity };
             })
-            .filter((p) => p.nama && (p.panjangMeter > 0 || p.quantity > 0));
+            .filter((p) => p.nama && (p.panjangMeter > 0 || p.quantity > 0) && p.tanggal);
         } catch (projErr) {
           console.warn('Tab Project belum terbaca:', projErr.message);
         }
@@ -614,10 +659,10 @@
       const monthSet = new Set();
 
       stokRows.forEach((r) => {
-        if (r.tanggal && r.tanggal.length >= 7) monthSet.add(r.tanggal.slice(0, 7));
+        if (/^\d{4}-\d{2}/.test(r.tanggal)) monthSet.add(r.tanggal.slice(0, 7));
       });
       projectRows.forEach((p) => {
-        if (p.tanggal && p.tanggal.length >= 7) monthSet.add(p.tanggal.slice(0, 7));
+        if (/^\d{4}-\d{2}/.test(p.tanggal)) monthSet.add(p.tanggal.slice(0, 7));
       });
 
       const sortedMonths = Array.from(monthSet).sort((a, b) => b.localeCompare(a));
@@ -700,8 +745,8 @@
 
     function formatDisplayDate(isoDate) {
       if (!isoDate) return '-';
-      const parts = isoDate.split('-');
-      if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
+      const match = String(isoDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (match) return `${match[3]}/${match[2]}/${match[1]}`;
       return isoDate;
     }
 
